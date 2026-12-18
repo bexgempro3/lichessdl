@@ -1,0 +1,413 @@
+name: Lichess rating 2700 - streaming to Releases
+
+# Single-file workflow. No checkout, no external source files, no Actions artifacts.
+# Filter only: keep games if BOTH original WhiteElo and BlackElo are >= 2700.
+# The chosen games are copied byte-for-byte, including original headers, moves and whitespace.
+# Group is chosen by min(WhiteElo, BlackElo).
+on:
+  workflow_dispatch:
+    inputs:
+      start_month:
+        description: 'First month (YYYY-MM)'
+        required: false
+        default: '2025-01'
+        type: string
+      end_month:
+        description: 'Last month (YYYY-MM); blank = newest published'
+        required: false
+        default: ''
+        type: string
+      force_reprocess:
+        description: 'Rebuild completed months too'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: lichess-2700
+
+# Avoid different workflow runs rewriting the same release at the same time.
+concurrency:
+  group: lichess-2700-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      months: ${{ steps.scan.outputs.months }}
+    steps:
+      - name: Find published, unfinished months
+        id: scan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START: ${{ inputs.start_month || '2025-01' }}
+          END: ${{ inputs.end_month || '' }}
+          FORCE: ${{ inputs.force_reprocess || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, urllib.request
+
+          start = os.environ['START']
+          end = os.environ['END'] or '9999-12'
+          for value in (start, end):
+              if value != '9999-12' and not re.fullmatch(r'20\d\d-(0[1-9]|1[0-2])', value):
+                  raise SystemExit(f'Invalid YYYY-MM: {value}')
+          if end < start:
+              raise SystemExit('end_month is earlier than start_month')
+
+          req = urllib.request.Request(
+              'https://database.lichess.org/standard/',
+              headers={'User-Agent': 'lichess-2700-github-actions/1.0'})
+          with urllib.request.urlopen(req, timeout=60) as response:
+              page = response.read().decode('utf-8', 'replace')
+          published = sorted(set(re.findall(
+              r'lichess_db_standard_rated_(20\d\d-(?:0[1-9]|1[0-2]))\.pgn\.zst(?=[\s<\"])', page)))
+          eligible = [m for m in published if start <= m <= end]
+          if not eligible:
+              print('No published months in requested range')
+
+          # Exactly ONE release/tag for all months. Create it once, before matrix jobs.
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['RELEASE_TAG']
+          if subprocess.run(['gh', 'release', 'view', tag, '--repo', repo],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+              subprocess.check_call([
+                  'gh', 'release', 'create', tag, '--repo', repo,
+                  '--latest=false', '--title', 'Lichess rating 2700',
+                  '--notes', ('All months, one release. Only games with BOTH WhiteElo '
+                              'and BlackElo >=2700; original PGN bytes preserved. '
+                              'Each month has a _COMPLETE-YYYY-MM.json marker.')])
+          release_id = subprocess.check_output([
+              'gh', 'api', f'repos/{repo}/releases/tags/{tag}',
+              '--jq', '.id'], text=True).strip()
+          asset_pages = json.loads(subprocess.check_output([
+              'gh', 'api', '--paginate', '--slurp',
+              f'repos/{repo}/releases/{release_id}/assets?per_page=100'], text=True))
+          asset_names = {a['name'] for page in asset_pages for a in page
+                         if a.get('state') == 'uploaded'}
+          completed = {m for m in eligible if f'_COMPLETE-{m}.json' in asset_names}
+
+          pending = eligible if os.environ['FORCE'].lower() == 'true' else [
+              m for m in eligible if m not in completed]
+          if len(pending) > 256:
+              raise SystemExit('Too many months for GitHub matrix (max 256)')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('months=' + json.dumps(pending, separators=(',', ':')) + '\n')
+          print(f'Published: {len(eligible)} | complete: {len(set(eligible) & completed)} | queued: {len(pending)}')
+          print('To process:', ', '.join(pending) if pending else '(nothing)')
+          PY
+
+  process:
+    needs: discover
+    if: ${{ needs.discover.outputs.months != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20 # GitHub Free: max 20 concurrent standard hosted jobs (account-wide); matrix max 256.
+      matrix:
+        month: ${{ fromJSON(needs.discover.outputs.months) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MONTH: ${{ matrix.month }}
+    steps:
+      - name: Prepare tools and clear only this month's stale assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd
+          fi
+          command -v g++ >/dev/null
+          command -v gh >/dev/null
+          mkdir -p "$RUNNER_TEMP/lichess-out"
+          tag="$RELEASE_TAG"
+
+          # Never delete the shared release or its tag. Only remove assets for
+          # THIS matrix month if it is being rerun after a failure or force.
+          release_id="$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.id')"
+          gh api --paginate --slurp \
+            "repos/${GH_REPO}/releases/${release_id}/assets?per_page=100" \
+            --jq '.[][] | .name' | while IFS= read -r asset; do
+              case "$asset" in
+                "lichess_${MONTH}_elo"*.pgn.zst|"_COMPLETE-${MONTH}.json")
+                  gh release delete-asset "$tag" "$asset" --repo "$GH_REPO" --yes ;;
+              esac
+            done
+
+      - name: Build very fast native streaming filter (embedded C++)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/filter.cpp" <<'CPP'
+          #include <algorithm>
+          #include <map>
+          #include <cerrno>
+          #include <chrono>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <filesystem>
+          #include <string>
+          #include <sys/statvfs.h>
+          #include <thread>
+          #include <unistd.h>
+          #include <signal.h>
+
+          namespace fs = std::filesystem;
+          static constexpr size_t MAX_RAW_SHARD = 96ull * 1024 * 1024;
+          static constexpr unsigned long long MIN_FREE = 3ull * 1024 * 1024 * 1024;
+          struct Group {
+            FILE* pipe = nullptr;
+            std::string path;
+            size_t bytes = 0;
+            unsigned part = 0;
+            unsigned long long games = 0;
+          };
+          static std::map<int, Group> groups;
+          static std::string dir, month;
+          static unsigned long long seen = 0, selected = 0;
+
+          [[noreturn]] static void fail(const std::string& message) {
+            std::fprintf(stderr, "FILTER ERROR: %s\n", message.c_str());
+            std::exit(1);
+          }
+          static void throttle() {
+            struct statvfs s;
+            for (;;) {
+              if (fs::exists(dir + "/UPLOAD_FAILED"))
+                fail("background upload failed");
+              if (statvfs(dir.c_str(), &s)) fail("statvfs failed");
+              auto free = (unsigned long long)s.f_bavail * s.f_frsize;
+              if (free > MIN_FREE) return;
+              std::fprintf(stderr, "Disk pressure: waiting for background upload to free space\n");
+              std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+          }
+          static void close_shard(Group& g) {
+            if (!g.pipe) return;
+            // pclose waits until zstd finishes writing and closes the file.
+            if (pclose(g.pipe) != 0) fail("zstd compression failed: " + g.path);
+            g.pipe = nullptr;
+            FILE* marker = std::fopen((g.path + ".ready").c_str(), "wb");
+            if (!marker) fail("cannot create ready marker");
+            if (std::fclose(marker)) fail("cannot close ready marker");
+            g.path.clear();
+            g.bytes = 0;
+            throttle();
+          }
+          static void open_shard(int bucket) {
+            Group& g = groups[bucket];
+            if (g.pipe) close_shard(g);
+            throttle();
+            char part[16];
+            std::snprintf(part, sizeof(part), "%03u", ++g.part);
+            g.path = dir + "/lichess_" + month + "_elo" + std::to_string(bucket)
+                   + "_part" + part + ".pgn.zst";
+            // Path is derived from a validated YYYY-MM and fixed filename tokens.
+            std::string cmd = "zstd -q -1 -T1 -c > '" + g.path + "'";
+            g.pipe = popen(cmd.c_str(), "w");
+            if (!g.pipe) fail("cannot launch zstd compressor");
+            if (setvbuf(g.pipe, nullptr, _IOFBF, 1 << 20))
+              fail("cannot buffer compressor pipe");
+            g.bytes = 0;
+          }
+          static void put(int bucket, const char* data, size_t n) {
+            if (!n) return;
+            Group& g = groups[bucket];
+            if (!g.pipe) open_shard(bucket);
+            if (std::fwrite(data, 1, n, g.pipe) != n)
+              fail("write to zstd failed (disk full or compressor exited)");
+            g.bytes += n;
+          }
+          static int parse_rating(const char* s, size_t n, const char* prefix, size_t p) {
+            if (n < p + 1 || std::memcmp(s, prefix, p) != 0) return -1;
+            size_t i = p;
+            int value = 0, digits = 0;
+            while (i < n && s[i] >= '0' && s[i] <= '9') {
+              value = value * 10 + s[i++] - '0';
+              ++digits;
+            }
+            return digits ? value : -1;
+          }
+          int main(int argc, char** argv) {
+            if (argc != 3) fail("usage: filter <outdir> <YYYY-MM>");
+            signal(SIGPIPE, SIG_IGN);
+            dir = argv[1]; month = argv[2];
+            if (month.size() != 7 || month[4] != '-') fail("invalid month");
+            char* line = nullptr;
+            size_t capacity = 0;
+            ssize_t n;
+            std::string headers;
+            headers.reserve(4096);
+            bool in_headers = false;
+            int white = -1, black = -1, bucket = -1;
+            unsigned long long lines = 0;
+
+            while ((n = getline(&line, &capacity, stdin)) != -1) {
+              size_t len = (size_t)n;
+              if (len >= 7 && std::memcmp(line, "[Event ", 7) == 0) {
+                ++seen;
+                in_headers = true;
+                white = black = -1;
+                bucket = -1;
+                headers.clear();
+              }
+              if (in_headers) {
+                headers.append(line, len);
+                int r = parse_rating(line, len, "[WhiteElo \"", 11);
+                if (r >= 0) white = r;
+                r = parse_rating(line, len, "[BlackElo \"", 11);
+                if (r >= 0) black = r;
+                // The exact original input bytes are written; do not normalize or reconstruct PGN.
+                // Lichess PGNs have a blank line between tags and movetext.
+                if ((len == 1 && line[0] == '\n')
+                    || (len == 2 && line[0] == '\r' && line[1] == '\n')) {
+                  in_headers = false;
+                  if (white >= 2700 && black >= 2700) {
+                    int lower = std::min(white, black);
+                    bucket = (lower / 100) * 100; // 2700, 2800, 2900, 3000, 3100, 3200, ...
+                    auto& g = groups[bucket];
+                    if (g.pipe && g.bytes >= MAX_RAW_SHARD) close_shard(g);
+                    put(bucket, headers.data(), headers.size());
+                    ++g.games; ++selected;
+                  }
+                  headers.clear();
+                }
+              } else if (bucket >= 0) {
+                put(bucket, line, len);
+              }
+              if (++lines % 250000 == 0) throttle();
+            }
+            std::free(line);
+            if (std::ferror(stdin)) fail("read error");
+            for (auto& [elo, g] : groups) close_shard(g);
+            if (seen == 0) fail("no PGN games parsed (unexpected archive format)");
+            FILE* f = std::fopen((dir + "/stats.tsv").c_str(), "wb");
+            if (!f) fail("cannot write stats.tsv");
+            std::fprintf(f, "seen\t%llu\nselected\t%llu\n", seen, selected);
+            for (const auto& [elo, g] : groups)
+              std::fprintf(f, "%d\t%llu\t%u\n", elo, g.games, g.part);
+            if (std::fclose(f)) fail("stats write failed");
+            std::fprintf(stderr, "Filter completed: %llu total games, %llu games >=2700 (both players)\n", seen, selected);
+          }
+          CPP
+          g++ -std=c++17 -O3 -march=native -pipe -DNDEBUG -pthread \
+            "$RUNNER_TEMP/filter.cpp" -o "$RUNNER_TEMP/lichess-filter"
+
+      - name: Stream / filter / shard / upload concurrently
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lichess-out"
+          tag="$RELEASE_TAG"
+          url="https://database.lichess.org/standard/lichess_db_standard_rated_${MONTH}.pgn.zst"
+          export GH_PROMPT_DISABLED=1
+          shopt -s nullglob
+
+          upload_worker() {
+            local ready file okay attempt n size hash
+            while true; do
+              for ready in "$out"/*.pgn.zst.ready; do
+                [[ -e "$ready" ]] || continue
+                file="${ready%.ready}"
+                [[ -f "$file" ]] || { echo "Missing shard: $file" >&2; return 1; }
+                okay=0
+                for attempt in 1 2 3 4 5; do
+                  if gh release upload "$tag" "$file" --repo "$GH_REPO" --clobber; then
+                    okay=1
+                    break
+                  fi
+                  sleep "$((attempt * 5))"
+                done
+                [[ "$okay" == 1 ]] || { echo "Upload failed: $file" >&2; return 1; }
+                n="$(basename "$file")"
+                size="$(stat -c '%s' "$file")"
+                hash="$(sha256sum "$file" | cut -d' ' -f1)"
+                printf '%s\t%s\t%s\n' "$n" "$size" "$hash" >> "$out/uploaded.tsv"
+                rm -f -- "$file" "$ready"
+                echo "Uploaded and deleted: $n ($size bytes)"
+              done
+              [[ -e "$out/PRODUCER_DONE" ]] && break
+              sleep 1
+            done
+          }
+          (
+            if ! upload_worker; then
+              touch "$out/UPLOAD_FAILED"
+              exit 1
+            fi
+          ) &
+          uploader_pid=$!
+
+          # No full source archive or uncompressed PGN ever touches the runner disk.
+          # Each zstd child streams directly to one 96-MiB-raw shard at a time.
+          set +e
+          curl -fLSs --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+            --retry 3 --retry-delay 5 "$url" |
+            zstd -q -dc |
+            "$RUNNER_TEMP/lichess-filter" "$out" "$MONTH"
+          pipeline_status=$?
+          set -e
+
+          touch "$out/PRODUCER_DONE"
+          set +e
+          wait "$uploader_pid"
+          uploader_status=$?
+          set -e
+          if (( pipeline_status != 0 || uploader_status != 0 )); then
+            echo "FAILED: download/filter=${pipeline_status}, upload=${uploader_status}. No completion marker written." >&2
+            exit 1
+          fi
+
+          # Completion marker is uploaded LAST: only then is this month trusted.
+          python3 - <<'PY'
+          import datetime, json, os
+          base = os.path.join(os.environ['RUNNER_TEMP'], 'lichess-out')
+          stats = {}
+          with open(os.path.join(base, 'stats.tsv')) as f:
+              for line in f:
+                  fields = line.rstrip('\n').split('\t')
+                  stats[fields[0]] = int(fields[1]) if len(fields) == 2 else {
+                      'games': int(fields[1]), 'shards': int(fields[2])}
+          assets = []
+          p = os.path.join(base, 'uploaded.tsv')
+          if os.path.exists(p):
+              with open(p) as f:
+                  for line in f:
+                      name, size, sha = line.strip().split('\t')
+                      assets.append({'name': name, 'bytes': int(size), 'sha256': sha})
+          assert len(assets) == sum(
+              v['shards'] for k, v in stats.items() if k not in ('seen', 'selected'))
+          doc = {
+              'month': os.environ['MONTH'],
+              'source': ('https://database.lichess.org/standard/'
+                         f'lichess_db_standard_rated_{os.environ["MONTH"]}.pgn.zst'),
+              'minimum_white_elo': 2700, 'minimum_black_elo': 2700,
+              'grouping': 'min(WhiteElo, BlackElo)',
+              'completed_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              'stats': stats, 'assets': sorted(assets, key=lambda a: a['name'])}
+          with open(os.path.join(base, f'_COMPLETE-{os.environ["MONTH"]}.json'), 'w') as f:
+              json.dump(doc, f, indent=2)
+          print('Completed:', json.dumps(stats))
+          PY
+
+          marker="$out/_COMPLETE-${MONTH}.json"
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$tag" "$marker" --repo "$GH_REPO" --clobber; then
+              echo "DONE: ${MONTH} -> https://github.com/${GH_REPO}/releases/tag/${tag}"
+              exit 0
+            fi
+            sleep "$((attempt * 5))"
+          done
+          echo 'Could not upload completion manifest; next run will retry the whole month.' >&2
+          exit 1
