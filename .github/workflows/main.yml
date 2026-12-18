@@ -116,7 +116,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.parallel_months }} # default 4; configurable up to 20 for healthy network.
+      max-parallel: ${{ fromJSON(inputs.parallel_months) }} # default 4; configurable up to 20 for healthy network.
       matrix:
         month: ${{ fromJSON(needs.discover.outputs.months) }}
     env:
