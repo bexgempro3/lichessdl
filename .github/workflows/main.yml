@@ -135,9 +135,9 @@ jobs:
           # Never delete the shared release or its tag. Only remove assets for
           # THIS matrix month if it is being rerun after a failure or force.
           release_id="$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.id')"
-          gh api --paginate --slurp \
+          gh api --paginate \
             "repos/${GH_REPO}/releases/${release_id}/assets?per_page=100" \
-            --jq '.[][] | .name' | while IFS= read -r asset; do
+            --jq '.[].name' | while IFS= read -r asset; do
               case "$asset" in
                 "lichess_${MONTH}_elo"*.pgn.zst|"_COMPLETE-${MONTH}.json")
                   gh release delete-asset "$tag" "$asset" --repo "$GH_REPO" --yes ;;
