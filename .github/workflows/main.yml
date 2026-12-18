@@ -475,12 +475,11 @@ jobs:
           import concurrent.futures as cf
           import os
           import re
-          import shutil
           import subprocess
           import sys
           import tempfile
+          import threading
           import time
-          import urllib.error
           import urllib.request
 
           url = sys.argv[1]
@@ -488,9 +487,11 @@ jobs:
           chunk_bytes = 128 * 1024 * 1024
           headers = {'User-Agent': 'lichess-2700-github-actions/1.0',
                      'Accept-Encoding': 'identity'}
+          month = os.environ.get('MONTH', '')
 
           def log(message):
-              print('[DOWNLOAD RANGE] ' + message, file=sys.stderr, flush=True)
+              print('[DOWNLOAD RANGE' + (' ' + month if month else '') + '] ' +
+                    message, file=sys.stderr, flush=True)
 
           def request(start, end):
               return urllib.request.Request(url, headers={**headers,
@@ -506,7 +507,6 @@ jobs:
                   if response.status == 206 and match:
                       total = int(match.group(1))
                       if len(response.read(2)) != 1:
-                          # A one-byte response is expected; read(2) must be 1.
                           raise ValueError('Invalid one-byte range response')
           except Exception as exc:
               log(f'Range probe unavailable ({exc}); use normal streaming')
@@ -522,12 +522,58 @@ jobs:
           log(f'HTTP 206 confirmed; {total} bytes, {count} chunks, {workers} connections, '
               f'buffer <= {workers * chunk_bytes // (1024*1024)} MiB')
 
+          # Independently report received bytes, even before the FIRST 128 MiB
+          # range completes. stdout remains binary-only for the Zstd stream.
+          progress_lock = threading.Lock()
+          partial = {}               # chunk index -> received bytes in current attempt
+          complete_bytes = 0         # validated, completely downloaded chunks
+          complete_chunks = 0
+          emitted_bytes = 0          # bytes forwarded downstream in source order
+          started = time.monotonic()
+          stop = threading.Event()
+
+          def monitor():
+              last_at = started
+              last_bytes = 0
+              last_change = started
+              # Emit a heartbeat every 10s regardless of whether any chunk finished.
+              while not stop.wait(10):
+                  now = time.monotonic()
+                  with progress_lock:
+                      downloaded = complete_bytes + sum(partial.values())
+                      finished = complete_chunks
+                      forwarded = emitted_bytes
+                      active = sorted(partial)
+                  if downloaded > last_bytes:
+                      last_change = now
+                  dt = max(0.01, now - last_at)
+                  inst = max(0, downloaded - last_bytes) / dt / (1024*1024)
+                  elapsed = max(0.01, now - started)
+                  avg = downloaded / elapsed / (1024*1024)
+                  pct = 100 * downloaded / total
+                  remain = (total - downloaded) / max(1, downloaded / elapsed)
+                  eta = f'{remain/60:.0f}m' if downloaded > 0 else 'unknown'
+                  inactive = int(now - last_change)
+                  note = (f' STALLED? no new bytes for {inactive}s'
+                          if inactive >= 60 else '')
+                  log(f'progress downloaded={downloaded/(1024**3):.3f}/'
+                      f'{total/(1024**3):.3f}GiB ({pct:.2f}%) '
+                      f'network={inst:.2f}MiB/s avg={avg:.2f}MiB/s '
+                      f'ETA={eta} chunks={finished}/{count} '
+                      f'active={active} streamed={forwarded/(1024**3):.3f}GiB'
+                      f'{note}')
+                  last_at = now
+                  last_bytes = downloaded
+
           def fetch(i, directory):
+              global complete_bytes, complete_chunks
               start = i * chunk_bytes
               end = min(total - 1, start + chunk_bytes - 1)
               size = end - start + 1
               path = os.path.join(directory, f'{i:05d}.part')
               for attempt in range(1, 5):
+                  with progress_lock:
+                      partial[i] = 0
                   try:
                       with urllib.request.urlopen(request(start, end), timeout=120) as response:
                           cr = response.headers.get('Content-Range', '').strip()
@@ -535,14 +581,24 @@ jobs:
                               raise ValueError(f'unexpected HTTP {response.status}, Content-Range={cr!r}')
                           with open(path, 'wb', buffering=1024*1024) as out:
                               remaining = size
+                              received = 0
                               while remaining:
-                                  block = response.read(min(1024*1024, remaining))
+                                  block = response.read(min(256*1024, remaining))
                                   if not block:
                                       raise IOError('truncated HTTP response')
                                   out.write(block)
+                                  received += len(block)
                                   remaining -= len(block)
+                                  with progress_lock:
+                                      partial[i] = received
+                      with progress_lock:
+                          complete_bytes += size
+                          complete_chunks += 1
+                          partial.pop(i, None)
                       return path
                   except Exception as exc:
+                      with progress_lock:
+                          partial.pop(i, None)
                       try:
                           os.remove(path)
                       except FileNotFoundError:
@@ -554,18 +610,30 @@ jobs:
 
           with tempfile.TemporaryDirectory(prefix='lichess-range-',
                                            dir=os.environ.get('RUNNER_TEMP')) as directory:
-              with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-                  pending = {}
-                  next_submit = 0
-                  for index in range(count):
-                      while next_submit < count and len(pending) < workers:
-                          pending[next_submit] = pool.submit(fetch, next_submit, directory)
-                          next_submit += 1
-                      path = pending.pop(index).result()
-                      with open(path, 'rb') as src:
-                          shutil.copyfileobj(src, sys.stdout.buffer, length=1024*1024)
-                      os.remove(path)
-                  sys.stdout.buffer.flush()
+              monitor_thread = threading.Thread(target=monitor, daemon=True)
+              monitor_thread.start()
+              try:
+                  with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+                      pending = {}
+                      next_submit = 0
+                      for index in range(count):
+                          while next_submit < count and len(pending) < workers:
+                              pending[next_submit] = pool.submit(fetch, next_submit, directory)
+                              next_submit += 1
+                          path = pending.pop(index).result()
+                          with open(path, 'rb') as src:
+                              while True:
+                                  block = src.read(1024*1024)
+                                  if not block:
+                                      break
+                                  sys.stdout.buffer.write(block)
+                                  with progress_lock:
+                                      emitted_bytes += len(block)
+                          os.remove(path)
+                      sys.stdout.buffer.flush()
+              finally:
+                  stop.set()
+                  monitor_thread.join(timeout=2)
           log('All byte ranges reassembled successfully')
           PY
 
