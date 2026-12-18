@@ -17,6 +17,11 @@ on:
         required: false
         default: ''
         type: string
+      parallel_months:
+        description: 'Months to download concurrently (1-20). Default 4 to avoid 6h timeout.'
+        required: false
+        default: 4
+        type: number
       force_reprocess:
         description: 'Rebuild completed months too'
         required: false
@@ -111,7 +116,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 20 # GitHub Free: max 20 concurrent standard hosted jobs (account-wide); matrix max 256.
+      max-parallel: ${{ inputs.parallel_months }} # default 4; configurable up to 20 for healthy network.
       matrix:
         month: ${{ fromJSON(needs.discover.outputs.months) }}
     env:
@@ -459,6 +464,111 @@ jobs:
           g++ -std=c++17 -O3 -march=native -flto -pipe -DNDEBUG -pthread \
             "$RUNNER_TEMP/filter.cpp" -o "$RUNNER_TEMP/lichess-filter"
 
+      - name: Prepare bounded multi-connection downloader
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/range-download.py" <<'PY'
+          # Download one Zstandard stream using bounded, verified HTTP byte ranges.
+          # Range chunks are concatenated in source order BEFORE zstd decompression.
+          # Total temporary disk: at most workers * chunk_size (+ partial writes).
+          import concurrent.futures as cf
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          url = sys.argv[1]
+          workers = 4
+          chunk_bytes = 128 * 1024 * 1024
+          headers = {'User-Agent': 'lichess-2700-github-actions/1.0',
+                     'Accept-Encoding': 'identity'}
+
+          def log(message):
+              print('[DOWNLOAD RANGE] ' + message, file=sys.stderr, flush=True)
+
+          def request(start, end):
+              return urllib.request.Request(url, headers={**headers,
+                                    'Range': f'bytes={start}-{end}'})
+
+          # A 206 response with exact Content-Range is mandatory. A 200 must
+          # never be interpreted as a chunk (it would corrupt the Zstd stream).
+          total = None
+          try:
+              with urllib.request.urlopen(request(0, 0), timeout=45) as response:
+                  match = re.fullmatch(r'bytes 0-0/(\d+)',
+                                       response.headers.get('Content-Range', '').strip())
+                  if response.status == 206 and match:
+                      total = int(match.group(1))
+                      if len(response.read(2)) != 1:
+                          # A one-byte response is expected; read(2) must be 1.
+                          raise ValueError('Invalid one-byte range response')
+          except Exception as exc:
+              log(f'Range probe unavailable ({exc}); use normal streaming')
+
+          if total is None:
+              log('HTTP Range unsupported; single connection fallback (6h not guaranteed)')
+              status = subprocess.call([
+                  'curl', '-fLSs', '--connect-timeout', '30',
+                  '--speed-limit', '1024', '--speed-time', '120', url])
+              sys.exit(status)
+
+          count = (total + chunk_bytes - 1) // chunk_bytes
+          log(f'HTTP 206 confirmed; {total} bytes, {count} chunks, {workers} connections, '
+              f'buffer <= {workers * chunk_bytes // (1024*1024)} MiB')
+
+          def fetch(i, directory):
+              start = i * chunk_bytes
+              end = min(total - 1, start + chunk_bytes - 1)
+              size = end - start + 1
+              path = os.path.join(directory, f'{i:05d}.part')
+              for attempt in range(1, 5):
+                  try:
+                      with urllib.request.urlopen(request(start, end), timeout=120) as response:
+                          cr = response.headers.get('Content-Range', '').strip()
+                          if response.status != 206 or cr != f'bytes {start}-{end}/{total}':
+                              raise ValueError(f'unexpected HTTP {response.status}, Content-Range={cr!r}')
+                          with open(path, 'wb', buffering=1024*1024) as out:
+                              remaining = size
+                              while remaining:
+                                  block = response.read(min(1024*1024, remaining))
+                                  if not block:
+                                      raise IOError('truncated HTTP response')
+                                  out.write(block)
+                                  remaining -= len(block)
+                      return path
+                  except Exception as exc:
+                      try:
+                          os.remove(path)
+                      except FileNotFoundError:
+                          pass
+                      if attempt == 4:
+                          raise RuntimeError(f'chunk {i}/{count} failed: {exc}') from exc
+                      log(f'chunk={i} retry={attempt}: {exc}')
+                      time.sleep(2 * attempt)
+
+          with tempfile.TemporaryDirectory(prefix='lichess-range-',
+                                           dir=os.environ.get('RUNNER_TEMP')) as directory:
+              with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+                  pending = {}
+                  next_submit = 0
+                  for index in range(count):
+                      while next_submit < count and len(pending) < workers:
+                          pending[next_submit] = pool.submit(fetch, next_submit, directory)
+                          next_submit += 1
+                      path = pending.pop(index).result()
+                      with open(path, 'rb') as src:
+                          shutil.copyfileobj(src, sys.stdout.buffer, length=1024*1024)
+                      os.remove(path)
+                  sys.stdout.buffer.flush()
+          log('All byte ranges reassembled successfully')
+          PY
+
       - name: Stream / filter / shard / upload concurrently
         shell: bash
         run: |
@@ -521,8 +631,7 @@ jobs:
           # The pv meter is streaming: it does NOT store the downloaded archive.
           echo "[START ${MONTH}] Download -> zstd decompress -> filter -> compress -> release upload"
           set +e
-          curl -fLSs --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-            --retry 3 --retry-delay 5 "$url" |
+          python3 "$RUNNER_TEMP/range-download.py" "$url" |
             pv "${pv_args[@]}" 2> >(tr '\r' '\n' | awk -v m="$MONTH" 'NF {print "[DOWNLOAD " m "] " $0; fflush()}' >&2) |
             zstd -q -dc |
             "$RUNNER_TEMP/lichess-filter" "$out" "$MONTH"
